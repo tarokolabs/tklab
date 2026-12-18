@@ -87,7 +87,7 @@ def k8s_command(
     elif classdef.is_file(init_cluster):
         create = f"tkctl create cluster -f {K8S_FILE}"
     else:
-        create = f"tkctl create cluster tk8s --mode {init_cluster}"
+        create = f"tkctl create cluster tk8s --preset {init_cluster}"
     if rerun and fresh:
         create = f"tkctl delete cluster {cluster_name} --yes; {create}"
     elif rerun:  # a build that outlived the wait may be done by now; create refuses a Ready one
