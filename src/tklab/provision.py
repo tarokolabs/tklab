@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import math
 import re
 import secrets
 import string
@@ -16,13 +18,14 @@ from . import classdef, roster
 from .classdef import ClassDef, Student, vm_name
 from .config import Config
 from .guac import RDP_PARAMS, SSH_PARAMS, GuacError
-from .pve import PveError, tags
+from .pve import TRANSIENT, PveError, tags
 
 VM_USER = "tk"  # the one account in every VM; the learner logs in as it
 ALPHABET = string.ascii_letters + string.digits
 AGENT_TIMEOUT = 300
 CLONE_TIMEOUT = 300
-FULL_CLONE_TIMEOUT = 900  # a full clone copies the template's data onto the node
+FULL_CLONE_TIMEOUT = 900  # the least a full clone or a migration is waited for
+PLACE_SECONDS_PER_GIB = 30  # beyond that, the template's disk size decides
 MIN_FREE = 32 * 1024**3  # a node needs this much free on the clone storage to take a VM
 K8S_TIMEOUT = 1200  # a cluster pulls its images from the internet; 20 min covers a slow link
 K8S_POLL = 10
@@ -36,6 +39,17 @@ UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 
 class ProvisionError(Exception):
     pass
+
+
+def place_timeout(disk_bytes: int) -> int:
+    """How long a full clone or a migration of a disk this big is waited for. Running out is
+    not a failure: the roster says the task is still running and a rerun finishes the seat."""
+    return max(FULL_CLONE_TIMEOUT, PLACE_SECONDS_PER_GIB * math.ceil(disk_bytes / 1024**3))
+
+
+def _still_running(err: PveError) -> bool:
+    """wait_task gave up waiting; the task itself goes on in PVE."""
+    return err.status == 504
 
 
 def _password(n: int = 16) -> str:
@@ -145,6 +159,7 @@ class _Cloner:
                 except PveError as e:
                     if "already exists" in str(e):
                         continue
+                    e.vmid = vmid  # type: ignore[attr-defined]  # for a reply that got lost
                     raise
                 return vmid, upid
 
@@ -188,6 +203,14 @@ class _Class:
         self.nodes = _pick_nodes(pve, cfg) if fixed == "auto" else [fixed]
         self._slots: dict[str, threading.BoundedSemaphore] = {}
         self._slots_lock = threading.Lock()
+        # full clones and migrations all read the template's node: at most clone_parallel of
+        # them at once, however many students --parallel runs (linked clones are not limited)
+        self.placing: contextlib.AbstractContextManager = (
+            threading.BoundedSemaphore(cfg.pve.clone_parallel)
+            if cfg.pve.clone_storage
+            else contextlib.nullcontext()
+        )
+        self.place_timeout = place_timeout(self.template_disk)
 
     def node_for(self, index: int) -> str:
         return self.nodes[index % len(self.nodes)]
@@ -209,19 +232,94 @@ def _clone_and_start(c: _Class, s: Student, node: str) -> roster.Entry:
     if want < c.template_disk:
         return replace(unplaced, error=f"disk {s.disk} is smaller than the template disk")
     cs = c.cfg.pve.clone_storage
-    timeout = FULL_CLONE_TIMEOUT if cs else CLONE_TIMEOUT
-    try:
-        vmid, upid = c.cloner.clone(name, node)
-        c.pve.wait_task(upid, timeout=timeout)
-    except PveError as e:
-        return replace(unplaced, error=f"clone: {e}")
-    if cs and node != c.cloner.template_node:
-        # The full clone sits on the template's node; move it (disk included) to its own node.
+    timeout = c.place_timeout if cs else CLONE_TIMEOUT
+    with c.placing:
         try:
-            c.pve.wait_task(c.pve.migrate(c.cloner.template_node, vmid, node), timeout=timeout)
+            vmid, upid = c.cloner.clone(name, node)
         except PveError as e:
-            return replace(unplaced, vmid=vmid, node=c.cloner.template_node, error=f"clone: {e}")
+            # no answer is not a no: PVE may have made the clone, so keep its VMID for the
+            # rerun to look at (pve.TRANSIENT and a gateway timeout)
+            lost = e.status in (*TRANSIENT, 504)
+            kept = getattr(e, "vmid", 0) if lost else 0
+            return replace(unplaced, vmid=kept, error=f"clone: {e}")
+        # from here the roster keeps the VMID: a rerun looks at what PVE has
+        where = c.cloner.template_node if cs else node
+        try:
+            c.pve.wait_task(upid, timeout=timeout)
+        except PveError as e:
+            why = "still running; rerun later to finish" if _still_running(e) else str(e)
+            return replace(unplaced, vmid=vmid, node=where, error=f"clone: {why}")
+        if cs and node != where:
+            # The full clone sits on the template's node; move it (disk included) to its own node.
+            failed = _migrate(c, vmid, where, node)
+            if failed is not None:
+                return replace(unplaced, vmid=vmid, node=failed[0], error=failed[1])
     return _setup(c, s, roster.Entry(s.name, vmid, node, "", "", "", _password()))
+
+
+def _migrate(c: _Class, vmid: int, source: str, target: str) -> tuple[str, str] | None:
+    """Move a stopped VM; None once it is on target, else (the node it is taken to be on, the
+    roster error). A move that outlasts its wait goes on in PVE: the seat names the target."""
+    try:
+        c.pve.wait_task(c.pve.migrate(source, vmid, target), timeout=c.place_timeout)
+    except PveError as e:
+        if _still_running(e):
+            return target, f"migrate: still running to {target}; rerun later to finish"
+        return source, f"migrate: {e}"
+    return None
+
+
+def _resume_placement(c: _Class, s: Student, index: int, e: roster.Entry) -> roster.Entry:
+    """A seat whose clone or migration did not finish: PVE says where the VM is now. Locked or
+    not visible yet: leave it for the next rerun. Off the template's node: set it up where it
+    is. Still on it: move it, then set it up. Gone: clone it again."""
+    kind = e.error.split(":", 1)[0]
+    if kind not in ("clone", "migrate"):
+        kind = "clone"
+    try:
+        return _place_again(c, s, index, e, kind)
+    except PveError as err:  # keep the seat on this path; connect alone would skip setup
+        return replace(e, error=f"{kind}: {err}")
+
+
+def _place_again(c: _Class, s: Student, index: int, e: roster.Entry, kind: str) -> roster.Entry:
+    name = vm_name(c.cd.name, s)
+    vm = next((v for v in c.pve.pool_vms(c.cfg.pve.pool) if v.get("vmid") == e.vmid), None)
+    if vm is None:
+        if not c.pve.vmid_free(e.vmid):
+            # a full clone joins the pool only when it ends; until then only nextid sees it
+            return replace(
+                e,
+                error=(
+                    f"{kind}: still running (VM {e.vmid} not in the pool yet); rerun later. "
+                    f"If PVE runs no clone task for it and qm config {e.vmid} names "
+                    f"{name}, remove it with: qm destroy {e.vmid}"
+                ),
+            )
+        return _clone_and_start(c, s, c.node_for(index))
+    if vm.get("name") != name:  # the id went back to PVE and now belongs to another VM
+        return _clone_and_start(c, s, c.node_for(index))
+    where = vm["node"]
+    lock = c.pve.vm_config(where, e.vmid).get("lock")
+    if lock:
+        return replace(
+            e,
+            node=where,
+            error=(
+                f"{kind}: still running ({lock} lock on VM {e.vmid}); rerun later to finish. "
+                f"If PVE runs no task for it, clear the lock with: qm unlock {e.vmid}"
+            ),
+        )
+    target = where
+    if c.cfg.pve.clone_storage and where == c.cloner.template_node:
+        target = c.node_for(index)
+        if target != where:
+            with c.placing:
+                failed = _migrate(c, e.vmid, where, target)
+            if failed is not None:
+                return replace(e, node=failed[0], error=failed[1])
+    password = e.vm_password or _password()
+    return _setup(c, s, roster.Entry(s.name, e.vmid, target, "", "", "", password))
 
 
 def _start(c: _Class, node: str, vmid: int) -> None:
@@ -385,6 +483,12 @@ def _provision_one(
                 current = e = _setup(c, s, previous)
                 if e.error:
                     return e
+            elif previous.error.startswith(("clone:", "migrate:")) or not previous.vm_password:
+                # never straight to connect: a VM without a password was never set up, and it
+                # may not be on its node yet
+                current = e = _resume_placement(c, s, index, previous)
+                if e.error:
+                    return e
         else:
             current = e = _clone_and_start(c, s, c.node_for(index))
             if e.error:
@@ -420,6 +524,8 @@ def create(
             f"roster at {path}; delete the class first"
         )
     c = _Class(cd, cfg, pve, guac, log)
+    # a seat's VMID stays its own while the roster names it, even when PVE does not show it
+    c.cloner.taken.update(e.vmid for e in previous.values() if e.vmid)
     with ThreadPoolExecutor(max_workers=parallel) as ex:
         entries = list(
             ex.map(

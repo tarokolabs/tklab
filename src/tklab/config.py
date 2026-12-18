@@ -28,6 +28,7 @@ class PveConfig:
     build_token_id: str | None = None  # only `create template` uses it
     clone_storage: str | None = None  # node-local storage for full clones; None = linked clones
     nodes: tuple[str, ...] = ()  # nodes `auto` may use; empty = every online node
+    clone_parallel: int = 2  # full clones and migrations on the template's node at one time
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,8 @@ storage = "nas-nfs"              # shared storage with images, snippets and impo
                                  # linked clones need qcow2 (NFS/dir) or thin storage, not plain LVM
 # clone_storage = "local-lvm"    # node-local storage for student VMs (full clones, local I/O);
                                  # unset: linked clones on `storage`, all disk I/O over the network
+# clone_parallel = 2             # with clone_storage: full clones + migrations at one time (they
+                                 # all copy from the template's node; --parallel covers the rest)
 template = 3900                  # template VMID (built by `tklab create template`)
 vmid_range = [3100, 3199]        # VMIDs for student VMs
 bridge = "vmbr0"
@@ -229,6 +232,10 @@ def load(path: Path | None = None) -> Config:
     clone_storage = _optional_str(
         pve, "clone_storage", "pve", "a storage name like local-lvm", errors
     )
+    clone_parallel = pve.get("clone_parallel", PveConfig.clone_parallel)
+    if not is_int(clone_parallel) or clone_parallel < 1:
+        errors.append("pve.clone_parallel must be a positive integer")
+        clone_parallel = PveConfig.clone_parallel
     nodes = pve.get("nodes", [])
     if not isinstance(nodes, list) or not all(isinstance(n, str) for n in nodes):
         errors.append('pve.nodes must be a list of node names like ["pve-node6", "pve-node7"]')
@@ -252,6 +259,7 @@ def load(path: Path | None = None) -> Config:
             build_token_id=build_token_id,
             clone_storage=clone_storage,
             nodes=tuple(nodes),
+            clone_parallel=clone_parallel,
         ),
         guacamole=GuacConfig(**g),
         vm=VmConfig(**v),
