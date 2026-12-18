@@ -480,9 +480,10 @@ def test_k8s_failure_is_recorded_and_only_that_step_is_redone_on_rerun():
     before = len(pve.calls)
     (again,) = provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, **QUIET)
     assert again.error == "" and again.guac_password == e.guac_password and again.ip == "10.0.0.5"
-    assert [c[0] for c in pve.calls[before:]] == ["config", "exec"]
-    again_script = script_of(pve.calls[-1])
-    assert "'tkctl delete cluster tk8s --yes; tkctl create cluster tk8s && " in again_script
+    assert [c[0] for c in pve.calls[before:]] == ["exec", "config"]
+    again_script = script_of(execs(pve)[-1])
+    # same init_cluster as last time: tkctl picks up from the phase that failed
+    assert "|| tkctl create cluster tk8s; } && " in again_script and "delete" not in again_script
     assert len(guac.users) == 1 and len(guac.connections) == 2
 
 
@@ -526,19 +527,25 @@ def test_describe_reads_the_k8s_tag_back():
 
 def test_k8s_command_three_forms_and_rerun():
     plain = provision.k8s_command("default", "tk8s", rerun=False)[2]
-    assert plain.startswith("/usr/sbin/runuser -u tk -- bash -lc '")
+    assert plain.startswith("exec 9>/run/tklab-k8s.lock; flock -n 9 || exit 75; ")
+    assert "|| exit 75; /usr/sbin/runuser -u tk -- bash -lc '" in plain
     inner = "'tkctl create cluster tk8s && tkctl use cluster tk8s && tkctl verify cluster tk8s'"
     assert inner in plain and plain.endswith("> /var/log/tklab-k8s.log 2>&1")
     preset = provision.k8s_command("ha", "tk8s", rerun=False)[2]
     assert "--mode ha && tkctl use cluster tk8s" in preset
     f = provision.k8s_command("/tmp/x.yaml", "demo", rerun=False)[2]
-    assert f.startswith("chmod 0644 /var/lib/tklab/cluster.yaml && /usr/sbin/runuser")
+    assert (
+        "; mv -f /var/lib/tklab/cluster.yaml.next /var/lib/tklab/cluster.yaml && "
+        "chmod 0644 /var/lib/tklab/cluster.yaml && /usr/sbin/runuser -u tk -- "
+    ) in f
     assert (
         "'tkctl create cluster -f /var/lib/tklab/cluster.yaml && tkctl use cluster demo && "
         "tkctl verify cluster demo'"
     ) in f
-    again = provision.k8s_command("ha", "tk8s", rerun=True)[2]
+    again = provision.k8s_command("ha", "tk8s", rerun=True, fresh=True)[2]
     assert "'tkctl delete cluster tk8s --yes; tkctl create cluster tk8s --mode ha && " in again
+    resumed = provision.k8s_command("ha", "tk8s", rerun=True)[2]
+    assert "|| tkctl create cluster tk8s --mode ha; } && " in resumed and "--yes" not in resumed
     assert "--yes" not in plain
     assert provision.k8s_command("ha", "tk8s", rerun=False)[:2] == ["/bin/bash", "-c"]
 
@@ -562,11 +569,12 @@ def test_k8s_file_is_written_before_exec_and_names_the_cluster(tmp_path):
     assert next(c for c in pve.calls if c[0] == "file-write") == (
         "file-write",
         3100,
-        "/var/lib/tklab/cluster.yaml",
+        "/var/lib/tklab/cluster.yaml.next",
         f.read_text(),
     )
     assert "tkctl verify cluster demo" in script_of(execs(pve)[0])
-    assert "k8s-file" in pve.vms[3100]["tags"].split(";")
+    digest = provision.file_digest(f.read_text())
+    assert f"k8s-file-{digest}" in pve.vms[3100]["tags"].split(";") and len(digest) == 12
 
 
 def test_k8s_per_student_values_run_their_own_commands():
@@ -590,7 +598,8 @@ def test_k8s_file_write_failure_is_a_k8s_error(tmp_path):
     assert e.error == "k8s: PVE 403: no file-write" and execs(pve) == []
 
 
-def test_k8s_rerun_resends_the_current_file_and_deletes_first(tmp_path):
+def test_k8s_rerun_resends_a_changed_file_and_deletes_first(tmp_path):
+    """tkctl would resume the half-built old cluster and keep its old values."""
     f = tmp_path / "demo.yaml"
     f.write_text("metadata:\n  name: demo\n")
     pve = FakePve(k8s_exit_for={"lab-k8s-101-alice": 1})
@@ -601,15 +610,16 @@ def test_k8s_rerun_resends_the_current_file_and_deletes_first(tmp_path):
     before = len(pve.calls)
     (again,) = provision.create(k8s_cd(["alice"], str(f)), CFG, pve, guac, parallel=1, **QUIET)
     assert again.error == ""
-    assert [c[0] for c in pve.calls[before:]] == ["config", "file-write", "exec"]
-    assert pve.calls[before][2] == {"tags": "lab;class-k8s-101;expires-2026-10-20;k8s-file"}
+    assert [c[0] for c in pve.calls[before:]] == ["file-write", "exec", "config"]
+    digest = provision.file_digest("metadata:\n  name: demo2\n")
+    assert pve.calls[-1][2] == {"tags": f"lab;class-k8s-101;expires-2026-10-20;k8s-file-{digest}"}
     assert next(c for c in pve.calls[before:] if c[0] == "file-write") == (
         "file-write",
         3100,
-        "/var/lib/tklab/cluster.yaml",
+        "/var/lib/tklab/cluster.yaml.next",
         "metadata:\n  name: demo2\n",
     )
-    assert "tkctl delete cluster demo2 --yes; tkctl create cluster -f" in script_of(pve.calls[-1])
+    assert "tkctl delete cluster demo2 --yes; tkctl create cluster -f" in script_of(execs(pve)[-1])
 
 
 def test_describe_rebuilds_init_cluster_per_student(tmp_path):
@@ -637,9 +647,11 @@ def test_k8s_rerun_refuses_while_the_previous_build_still_runs():
         "rerun when it is done"
     )
     assert again.guac_password == e.guac_password and again.ip == e.ip
-    rerun_script = script_of(pve.calls[-1])
-    assert rerun_script.startswith("pgrep -f '[t]kctl create cluster' >/dev/null && exit 75; ")
-    assert "pgrep" not in script_of(execs(pve)[0])
+    # every build holds a lock for as long as it runs; a rerun that cannot take it is busy
+    for script in (script_of(execs(pve)[0]), script_of(pve.calls[-1])):
+        assert "pgrep" not in script
+        assert script.startswith("exec 9>/run/tklab-k8s.lock; flock -n 9 || exit 75; ")
+        assert "' 9>&- > /var/log/tklab-k8s.log 2>&1" in script  # the build does not inherit it
 
 
 def test_k8s_rerun_without_init_cluster_clears_the_error_and_keeps_secrets():
@@ -894,3 +906,123 @@ def test_a_clone_whose_reply_was_lost_keeps_its_vmid_and_is_not_cloned_twice():
     (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
     assert again.error == "" and again.vmid == 3100 and again.node == "pve-node7"
     assert sorted(pve.vms) == [3100]
+
+
+def test_k8s_rerun_with_another_init_cluster_deletes_first():
+    pve = FakePve(k8s_exit_for={"lab-k8s-101-alice": 1})
+    guac = FakeGuac()
+    provision.create(k8s_cd(["alice"], "ha"), CFG, pve, guac, parallel=1, **QUIET)
+    pve.k8s_exit_for.clear()
+    (again,) = provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, **QUIET)
+    assert again.error == ""
+    assert "'tkctl delete cluster tk8s --yes; tkctl create cluster tk8s && " in script_of(
+        execs(pve)[-1]
+    )
+    assert "k8s-default" in pve.vms[3100]["tags"].split(";")
+
+
+def test_k8s_rerun_of_a_vm_without_a_k8s_tag_deletes_first():
+    pve = FakePve(k8s_exit_for={"lab-k8s-101-alice": 1})
+    guac = FakeGuac()
+    provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, **QUIET)
+    pve.vms[3100]["tags"] = "lab;class-k8s-101"  # what was built is unknown
+    pve.k8s_exit_for.clear()
+    provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, **QUIET)
+    assert "'tkctl delete cluster tk8s --yes; " in script_of(execs(pve)[-1])
+
+
+def test_k8s_rerun_with_the_same_file_resumes(tmp_path):
+    f = tmp_path / "demo.yaml"
+    f.write_text("metadata:\n  name: demo\n")
+    pve = FakePve(k8s_exit_for={"lab-k8s-101-alice": 1})
+    guac = FakeGuac()
+    provision.create(k8s_cd(["alice"], str(f)), CFG, pve, guac, parallel=1, **QUIET)
+    pve.k8s_exit_for.clear()
+    (again,) = provision.create(k8s_cd(["alice"], str(f)), CFG, pve, guac, parallel=1, **QUIET)
+    assert again.error == ""
+    script = script_of(execs(pve)[-1])
+    assert "|| tkctl create cluster -f /var/lib/tklab/cluster.yaml; } && " in script
+    assert "delete" not in script
+
+
+def test_describe_reads_a_file_tag_with_its_digest_and_the_old_bare_one():
+    for tag in ("k8s-file", "k8s-file-0123456789ab"):
+        assert provision.init_cluster_of({"tags": f"lab;{tag}"}) == "cluster.yaml"
+
+
+def test_a_busy_rerun_with_a_new_value_keeps_the_old_tag_so_the_next_one_deletes():
+    """The tag says what was built; it may only change once the new command got the lock."""
+    pve = FakePve(k8s_exit_for={"lab-k8s-101-alice": 1})
+    guac = FakeGuac()
+    provision.create(k8s_cd(["alice"], "ha"), CFG, pve, guac, parallel=1, **QUIET)
+    pve.k8s_exit_for["lab-k8s-101-alice"] = provision.K8S_BUSY
+    (busy,) = provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, **QUIET)
+    assert "still running" in busy.error
+    assert "k8s-ha" in pve.vms[3100]["tags"].split(";")
+    pve.k8s_exit_for.clear()
+    (again,) = provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, **QUIET)
+    assert again.error == ""
+    assert "'tkctl delete cluster tk8s --yes; " in script_of(execs(pve)[-1])
+    assert "k8s-default" in pve.vms[3100]["tags"].split(";")
+
+
+def test_a_rerun_whose_exec_fails_keeps_the_old_tag():
+    pve = FakePve(k8s_exit_for={"lab-k8s-101-alice": 1})
+    guac = FakeGuac()
+    provision.create(k8s_cd(["alice"], "ha"), CFG, pve, guac, parallel=1, **QUIET)
+    real = pve.agent_exec
+    pve.agent_exec = lambda node, vmid, command: (_ for _ in ()).throw(PveError(500, "agent"))
+    (e,) = provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, **QUIET)
+    assert e.error == "k8s: PVE 500: agent" and "k8s-ha" in pve.vms[3100]["tags"].split(";")
+    pve.agent_exec, pve.k8s_exit_for = real, {}
+    provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, **QUIET)
+    assert "'tkctl delete cluster tk8s --yes; " in script_of(execs(pve)[-1])
+
+
+def test_the_tag_records_the_file_content_that_was_sent(tmp_path, monkeypatch):
+    f = tmp_path / "demo.yaml"
+    f.write_text("metadata:\n  name: demo\n")
+    pve, guac = FakePve(), FakeGuac()
+    real = provision._setup
+
+    def setup_then_edit(c, s, e):  # the instructor saves the file while the VM boots
+        out = real(c, s, e)
+        f.write_text("metadata:\n  name: demo\nspec: {}\n")
+        return out
+
+    monkeypatch.setattr(provision, "_setup", setup_then_edit)
+    provision.create(k8s_cd(["alice"], str(f)), CFG, pve, guac, parallel=1, **QUIET)
+    sent = next(c for c in pve.calls if c[0] == "file-write")[3]
+    assert f"k8s-file-{provision.file_digest(sent)}" in pve.vms[3100]["tags"].split(";")
+
+
+def test_a_resumed_build_skips_create_when_the_cluster_finished_meanwhile():
+    """A build that outlived K8S_TIMEOUT may be Ready by the rerun; tkctl create refuses a
+    Ready cluster, so the rerun goes straight to use and verify."""
+    resumed = provision.k8s_command("default", "tk8s", rerun=True)[2]
+    ready = 'grep -A1 -x status: /opt/taroko/clusters/tk8s/cluster.yaml | grep -qx "  phase: Ready"'
+    assert f"'{{ {ready} || tkctl create cluster tk8s; }} && tkctl use cluster tk8s && " in resumed
+    for script in (
+        provision.k8s_command("default", "tk8s", rerun=False)[2],
+        provision.k8s_command("default", "tk8s", rerun=True, fresh=True)[2],
+    ):
+        assert "phase: Ready" not in script
+
+
+def test_a_tag_that_cannot_be_written_after_the_build_does_not_fail_the_seat():
+    pve = FakePve(k8s_exit_for={"lab-k8s-101-alice": 1})
+    guac = FakeGuac()
+    provision.create(k8s_cd(["alice"], "ha"), CFG, pve, guac, parallel=1, **QUIET)
+    pve.k8s_exit_for.clear()
+    real = pve.set_config
+
+    def set_config(node, vmid, **kv):
+        if "tags" in kv:
+            raise PveError(500, "cfs lock")
+        return real(node, vmid, **kv)
+
+    pve.set_config = set_config
+    said: list[str] = []
+    (e,) = provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, log=said.append)
+    assert e.error == ""
+    assert any("cfs lock" in m and "tag" in m for m in said)
