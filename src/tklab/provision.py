@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import math
 import re
 import secrets
@@ -33,6 +34,8 @@ K8S_PER_NODE = 2  # more clusters at once on one PVE node starve each other duri
 K8S_LOG = "/var/log/tklab-k8s.log"
 K8S_FILE = "/var/lib/tklab/cluster.yaml"  # where a student's cluster.yaml lands in the VM
 K8S_BUSY = 75  # a rerun's exit code when the previous attempt's tkctl is still running
+K8S_LOCK = "/run/tklab-k8s.lock"  # held by the build while it runs
+K8S_CLUSTERS = "/opt/taroko/clusters"  # tkctl's state, one directory per cluster
 SIZE_RE = re.compile(r"^(\d+)([KMGT])$")
 UNITS = {"K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
 
@@ -68,35 +71,58 @@ def size_bytes(size: str) -> int:
     return int(m.group(1)) * UNITS[m.group(2)]
 
 
-def k8s_command(init_cluster: str, cluster_name: str, *, rerun: bool) -> list[str]:
+def k8s_command(
+    init_cluster: str, cluster_name: str, *, rerun: bool, fresh: bool = False
+) -> list[str]:
     """The guest-agent command that builds the student's cluster: tkctl as the VM user, output
-    to K8S_LOG. A cluster.yaml is made world-readable first (the agent writes it 0666); a rerun
-    deletes what the failed attempt left, since tkctl would resume the old topology, but not
-    while that attempt is still running (a timed-out build keeps going in the VM)."""
+    to K8S_LOG. A cluster.yaml is made world-readable first (the agent writes it 0666).
+
+    The command holds K8S_LOCK for as long as the build runs (a timed-out build keeps going in
+    the VM), so a rerun that cannot take it exits K8S_BUSY before touching the file or the
+    log. A rerun repeats the same `tkctl create`, which picks up from the phase that failed;
+    `fresh` (init_cluster or the file changed since) deletes the old cluster first, since
+    tkctl would resume it with its old values."""
     if init_cluster == "default":
         create = "tkctl create cluster tk8s"
     elif classdef.is_file(init_cluster):
         create = f"tkctl create cluster -f {K8S_FILE}"
     else:
         create = f"tkctl create cluster tk8s --mode {init_cluster}"
-    delete = f"tkctl delete cluster {cluster_name} --yes; " if rerun else ""
-    inner = (
-        f"{delete}{create} && tkctl use cluster {cluster_name} && "
-        f"tkctl verify cluster {cluster_name}"
-    )
-    root = f"chmod 0644 {K8S_FILE} && " if classdef.is_file(init_cluster) else ""
-    if rerun:  # [t] so pgrep does not match this very command line
-        root = f"pgrep -f '[t]kctl create cluster' >/dev/null && exit {K8S_BUSY}; " + root
-    script = f"{root}/usr/sbin/runuser -u {VM_USER} -- bash -lc '{inner}' > {K8S_LOG} 2>&1"
-    return ["/bin/bash", "-c", script]
+    if rerun and fresh:
+        create = f"tkctl delete cluster {cluster_name} --yes; {create}"
+    elif rerun:  # a build that outlived the wait may be done by now; create refuses a Ready one
+        state = f"{K8S_CLUSTERS}/{cluster_name}/cluster.yaml"
+        ready = f'grep -A1 -x status: {state} | grep -qx "  phase: Ready"'
+        create = f"{{ {ready} || {create}; }}"
+    inner = f"{create} && tkctl use cluster {cluster_name} && tkctl verify cluster {cluster_name}"
+    # this shell holds the lock until the build ends; the build itself gets fd 9 closed, so
+    # tkctl's children (containers, units) cannot keep it after
+    busy = f"exec 9>{K8S_LOCK}; flock -n 9 || exit {K8S_BUSY}; "
+    root = ""
+    if classdef.is_file(init_cluster):  # sent next to it: a running build keeps its file
+        root = f"mv -f {K8S_FILE}.next {K8S_FILE} && chmod 0644 {K8S_FILE} && "
+    run = f"/usr/sbin/runuser -u {VM_USER} -- bash -lc '{inner}' 9>&- > {K8S_LOG} 2>&1"
+    return ["/bin/bash", "-c", f"{busy}{root}{run}"]
 
 
-def _tags(cd: ClassDef, s: Student) -> str:
+def file_digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _k8s_tag(init_cluster: str, text: str | None = None) -> str:
+    """What the VM's tag says was asked of it; a file by its content (`text`, as sent), so
+    that a rerun can tell a changed file (delete and rebuild) from the same one (resume)."""
+    if not classdef.is_file(init_cluster):
+        return f"k8s-{init_cluster}"
+    return f"k8s-file-{file_digest(text)}" if text is not None else "k8s-file"
+
+
+def _tags(cd: ClassDef, s: Student, text: str | None = None) -> str:
     t = ["lab", f"class-{cd.name}"]
     if cd.expires:
         t.append(f"expires-{cd.expires.isoformat()}")
     if s.init_cluster is not None:
-        t.append("k8s-file" if classdef.is_file(s.init_cluster) else f"k8s-{s.init_cluster}")
+        t.append(_k8s_tag(s.init_cluster, text))
     return ";".join(t)
 
 
@@ -105,7 +131,7 @@ def init_cluster_of(vm: dict) -> str | None:
     for t in tags(vm):
         if t == "k8s":
             return "default"
-        if t == "k8s-file":
+        if t == "k8s-file" or t.startswith("k8s-file-"):
             return classdef.FILE_PLACEHOLDER
         if t.startswith("k8s-"):
             return t.removeprefix("k8s-")
@@ -410,8 +436,10 @@ def _connect(c: _Class, s: Student, e: roster.Entry, *, resume: bool) -> roster.
 def _k8s(c: _Class, s: Student, e: roster.Entry, *, rerun: bool, retag: bool) -> roster.Entry:
     """Build the tk8s cluster inside a connected VM through the guest agent; keeps e's secrets.
     Any resumed student (`retag`) first gets the tag rewritten, since the instructor may have
-    changed the value since the clone; a rerun of the cluster step itself (the roster says
-    `k8s:`) also has the command delete the previous attempt's cluster."""
+    changed the value since the clone. A rerun of the cluster step itself (the roster says
+    `k8s:`) repeats the same tkctl create, which resumes; when the tag shows init_cluster (or
+    the file's content) changed since, the command deletes the previous attempt's cluster
+    first, since tkctl would resume the old one with its old values."""
     name = vm_name(c.cd.name, s)
     assert s.init_cluster is not None
 
@@ -432,13 +460,20 @@ def _k8s(c: _Class, s: Student, e: roster.Entry, *, rerun: bool, retag: bool) ->
                 "keep name: under metadata:"
             )
         cluster = found
+    fresh = False
+    if rerun:  # the tag still says what the failed attempt was asked to build
+        try:
+            vms = c.pve.pool_vms(c.cfg.pve.pool)
+            vm: dict = next((v for v in vms if v.get("vmid") == e.vmid), {})
+        except PveError as err:
+            return outcome(f"k8s: {err}")
+        built = next((t for t in tags(vm) if t == "k8s" or t.startswith("k8s-")), None)
+        fresh = built != _k8s_tag(s.init_cluster, text)
     with c.k8s_slot(e.node):
         try:
-            if retag:
-                c.pve.set_config(e.node, e.vmid, tags=_tags(c.cd, s))
             if text is not None:
-                c.pve.agent_file_write(e.node, e.vmid, K8S_FILE, text)
-            command = k8s_command(s.init_cluster, cluster, rerun=rerun)
+                c.pve.agent_file_write(e.node, e.vmid, f"{K8S_FILE}.next", text)
+            command = k8s_command(s.init_cluster, cluster, rerun=rerun, fresh=fresh)
             pid = c.pve.agent_exec(e.node, e.vmid, command)
             elapsed = 0
             while True:
@@ -446,14 +481,21 @@ def _k8s(c: _Class, s: Student, e: roster.Entry, *, rerun: bool, retag: bool) ->
                 if status.get("exited"):
                     break
                 if elapsed >= K8S_TIMEOUT:
-                    return outcome(
-                        f"k8s: still running after {K8S_TIMEOUT}s, see {K8S_LOG} in the VM"
-                    )
+                    break
                 c.sleep(K8S_POLL)
                 elapsed += K8S_POLL
+            code = int(status.get("exitcode", 1)) if status.get("exited") else None
+            # the tag names what this command builds once it holds the lock (whatever it
+            # exits with); before that, the VM still holds what the tag says
         except PveError as err:
             return outcome(f"k8s: {err}")
-    code = int(status.get("exitcode", 1))
+        if code != K8S_BUSY and (retag or text is not None):
+            try:
+                c.pve.set_config(e.node, e.vmid, tags=_tags(c.cd, s, text))
+            except PveError as err:  # the build stands; a rerun without the tag rebuilds
+                c.log(f"{name}: could not update the k8s tag: {err}")
+    if code is None:
+        return outcome(f"k8s: still running after {K8S_TIMEOUT}s, see {K8S_LOG} in the VM")
     if rerun and code == K8S_BUSY:
         return outcome(
             f"k8s: the previous attempt is still running in the VM (see {K8S_LOG}); "
