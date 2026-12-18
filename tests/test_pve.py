@@ -393,3 +393,70 @@ def test_agent_file_write_posts_file_and_content():
     assert key == ("POST", "/nodes/pve-node7/qemu/3102/agent/file-write")
     assert "file=%2Fvar%2Flib%2Ftklab%2Fcluster.yaml" in body
     assert "content=metadata%3A%0A++name%3A+a%0A" in body
+
+
+def flaky(failures, payload):
+    """A route that raises each of `failures` once, in order, then answers `payload`."""
+    left = list(failures)
+
+    def route(req):
+        return left.pop(0) if left else payload
+
+    return route
+
+
+def test_get_rides_out_broken_pipes_and_596():
+    slept = []
+    op = opener_with(
+        {
+            ("GET", "/cluster/resources"): flaky(
+                [http_error(596, b"Broken pipe"), ConnectionResetError(54, "reset by peer")],
+                [{"vmid": 3100, "node": "n2"}],
+            )
+        }
+    )
+    c = pve.Pve("https://pve:8006", "lab@pve!tklab", "SECRET", opener=op, sleep=slept.append)
+    assert c.vm_node(3100) == "n2"
+    assert len(op.calls) == 3 and slept == [2, 4]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        http_error(502, b"bad gateway"),
+        http_error(503, b"unavailable"),
+        urllib.error.URLError(BrokenPipeError(32, "Broken pipe")),
+        BrokenPipeError(32, "Broken pipe"),
+    ],
+)
+def test_get_retries_each_transient_failure(failure):
+    c, op = client({("GET", "/cluster/resources"): flaky([failure], [{"vmid": 1, "node": "n"}])})
+    assert c.vm_node(1) == "n" and len(op.calls) == 2
+
+
+def test_get_gives_up_after_four_tries_with_the_last_error():
+    c, op = client({("GET", "/cluster/resources"): http_error(596, b"Broken pipe")})
+    with pytest.raises(pve.PveError) as e:
+        c.vm_node(1)
+    assert e.value.status == 596 and len(op.calls) == 4
+
+
+def test_a_get_that_pve_refuses_is_not_retried():
+    c, op = client({("GET", "/cluster/resources"): http_error(403, b'{"errors":"denied"}')})
+    with pytest.raises(pve.PveError):
+        c.vm_node(1)
+    assert len(op.calls) == 1
+
+
+def test_a_post_is_never_retried():
+    c, op = client({("POST", "/nodes/n1/qemu/3900/clone"): http_error(596, b"Broken pipe")})
+    with pytest.raises(pve.PveError) as e:
+        c.clone("n1", 3900, 3101, "x", "lab", "n1")
+    assert e.value.status == 596 and len(op.calls) == 1
+
+
+def test_a_reset_connection_is_a_pve_error_not_an_unexpected_one():
+    c, _ = client({("POST", "/nodes/n1/qemu/3900/clone"): ConnectionResetError(54, "reset")})
+    with pytest.raises(pve.PveError) as e:
+        c.clone("n1", 3900, 3101, "x", "lab", "n1")
+    assert e.value.status == 0 and "reset" in str(e.value)

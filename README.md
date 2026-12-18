@@ -50,13 +50,13 @@ init_cluster = "ha"
 
 每位學員一台 `lab-<班名>-<學員>` 的 VM（tag `lab;class-<班名>;expires-<日期>`），Guacamole 一個帳號（有名字的學員用名字，編號的用 `<班名>-<編號>`）與兩條連線：`<班名>-<學員> SSH` 和 `<班名>-<學員> Browser`（RDP 進去就是一個 Firefox 視窗，關掉瀏覽器連線就結束；沒有桌面）。名冊（VMID、IP、Guacamole 帳密、VM 的 `student` 密碼、失敗原因）寫在 `$XDG_STATE_HOME/tklab/<班名>.csv`（預設 `~/.local/state/…`），權限 0600，`describe class --roster` 會印出來。
 
-`--parallel N`（預設 5）控制同時建幾台。某位學員失敗時其他人照建，名冊的 `error` 欄寫原因，結束碼 1；把原因排除後**再跑一次同一道 `create class`** 會續建：已完成的學員不動，失敗的從中斷處接下去（clone 失敗的重 clone、沒拿到 IP 的再等一次、Guacamole 沒建好的補建）。班級已有 VM 但名冊不在時會拒絕，避免建出重複的 VM。
+`--parallel N`（預設 5）控制同時建幾台。某位學員失敗時其他人照建，名冊的 `error` 欄寫原因，結束碼 1；把原因排除後**再跑一次同一道 `create class`** 會續建：已完成的學員不動，失敗的從中斷處接下去（clone 失敗的重 clone；clone 或遷移還沒做完的，先問 PVE 這台 VM 現在在哪：還在遷移（VM 有 lock）或還在 clone（還沒進 pool，但 VMID 被占用）就留給下一次，已經離開範本節點就在原地設定開機，還在範本節點就先遷移再設定，VM 不見了或那個 VMID 已經是別台 VM 才重新 clone；clone 的請求送出後沒收到回應時，名冊也會留著 VMID，不會重複 clone；沒拿到 IP 的再等一次；Guacamole 沒建好的補建）。班級已有 VM 但名冊不在時會拒絕，避免建出重複的 VM。
 
 結束碼：0 成功；1 有學員失敗、刪除有殘留或 PVE／Guacamole 回錯（一行訊息，不是 traceback）；2 用法或設定錯誤。`TK_ASSUME_YES=1` 等同 `--yes`。
 
 ## 設定檔
 
-`pve.clone_storage`（例如 `"local-lvm"`）設了以後，學員 VM 會 **full clone** 到目標節點的本機儲存，磁碟 I/O 不再經過 NAS，開班每台約 1 到 2 分鐘；`node = "auto"` 會挑該儲存剩餘空間最多的節點、剩不到 32 GiB 的跳過；`pve.nodes` 可以限制 `auto` 只用哪幾台（例如 `["pve-node6", "pve-node7", "pve-node8", "pve-node9"]`）。沒設就是 linked clone，11 秒一台，但所有 I/O 都走共用儲存。互動式 `init` 看到節點有 lvmthin／zfs 儲存時會問這題。範本磁碟本身只有 `template.disk`（預設 12G）大，clone 後才放大到 `vm.disk`，因為 full clone 與遷移搬的是整顆虛擬磁碟。
+`pve.clone_storage`（例如 `"local-lvm"`）設了以後，學員 VM 會 **full clone** 到目標節點的本機儲存，磁碟 I/O 不再經過 NAS，開班每台約 1 到 2 分鐘；`node = "auto"` 會挑該儲存剩餘空間最多的節點、剩不到 32 GiB 的跳過；`pve.nodes` 可以限制 `auto` 只用哪幾台（例如 `["pve-node6", "pve-node7", "pve-node8", "pve-node9"]`）。沒設就是 linked clone，11 秒一台，但所有 I/O 都走共用儲存。互動式 `init` 看到節點有 lvmthin／zfs 儲存時會問這題。範本磁碟本身只有 `template.disk`（預設 12G）大，clone 後才放大到 `vm.disk`，因為 full clone 與遷移搬的是整顆虛擬磁碟。full clone 都在範本所在的節點上做，再遷移到目標節點，所以這一段另外限流：`pve.clone_parallel`（預設 2）是範本節點上同時進行的 clone 加遷移台數，跟 `--parallel` 分開，`--parallel 8` 也不會讓八台同時搬資料。clone 與遷移的等待上限依範本磁碟大小算（每 GiB 30 秒、最少 15 分鐘）；等不到時 PVE 那邊的工作照常做完，名冊寫 `clone: still running` 或 `migrate: still running`（這一輪結束碼仍是 1），之後再跑一次 `create class` 就會接著設定，不會重 clone。名冊寫某台 VM 有 lock 但 PVE 上其實沒有工作在跑時，照訊息在節點上執行 `qm unlock <VMID>`；一直顯示「not in the pool yet」時，先用 `qm config <VMID>` 確認是這位學員的 VM，再依訊息 `qm destroy`。`create class` 對 PVE API 的查詢（GET）遇到連線中斷、596、502、503 會自動重試三次（間隔 2、4、8 秒）。
 
 `$XDG_CONFIG_HOME/tklab/config.toml`（預設 `~/.config/tklab/config.toml`）；`tklab init` 會產生含註解的範本。token 與密碼從環境變數或 `secrets.env`（0600，`init` 寫的）讀，環境變數優先。PVE 的 TLS 一律驗證，自簽 CA 用 `pve.ca_file` 指定（`/etc/pve/pve-root-ca.pem`）。
 

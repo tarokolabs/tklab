@@ -193,3 +193,17 @@ def test_pve_nodes_allow_list_is_optional(tmp_path):
     p.write_text(GOOD.replace('node = "pve-node7"', 'node = "auto"\nnodes = "pve-node6"'))
     with pytest.raises(config.ConfigError, match=r"pve\.nodes"):
         config.load(p)
+
+
+def test_clone_parallel_defaults_to_two_and_must_be_positive(tmp_path):
+    p = tmp_path / "c.toml"
+    p.write_text(GOOD)
+    assert config.load(p).pve.clone_parallel == 2
+    p.write_text(GOOD.replace('storage = "nas-nfs"', 'storage = "nas-nfs"\nclone_parallel = 3'))
+    assert config.load(p).pve.clone_parallel == 3
+    for bad in ("0", "-1", '"2"'):
+        p.write_text(
+            GOOD.replace('storage = "nas-nfs"', f'storage = "nas-nfs"\nclone_parallel = {bad}')
+        )
+        with pytest.raises(config.ConfigError, match="clone_parallel"):
+            config.load(p)

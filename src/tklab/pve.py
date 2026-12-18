@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import ssl
@@ -73,6 +74,8 @@ def _send(opener, req: urllib.request.Request, method: str, path: str) -> Any:
         if isinstance(e.reason, ssl.SSLCertVerificationError):
             hint = "; set pve.ca_file to the PVE CA (/etc/pve/pve-root-ca.pem)"
         raise PveError(0, f"{method} {path}: {e.reason}{hint}") from e
+    except (OSError, http.client.HTTPException) as e:  # a reset or broken connection
+        raise PveError(0, f"{method} {path}: {e}") from e
 
 
 def _default_opener(ca_file: str | None):
@@ -80,6 +83,12 @@ def _default_opener(ca_file: str | None):
     return lambda req, timeout=None, context=None: urllib.request.urlopen(
         req, timeout=timeout, context=ctx
     )
+
+
+# a GET is tried again after these: a connection that broke (0), pveproxy's broken pipe or
+# timeout towards the node (596), a proxy in between (502, 503). Anything else is PVE's answer.
+TRANSIENT = (0, 502, 503, 596)
+GET_DELAYS = (2, 4, 8)  # seconds between the four tries
 
 
 def _nextid_free(request, vmid: int) -> bool:
@@ -114,6 +123,19 @@ class Pve:
         return f"Pve({self.base}, {self.token_id})"
 
     def request(self, method: str, path: str, params: dict | None = None) -> Any:
+        """One call; a GET (it changes nothing) is tried again after a transient failure. A POST,
+        PUT or DELETE never is: a clone or a start that did happen must not happen twice."""
+        delays = GET_DELAYS if method == "GET" else ()
+        for delay in delays:
+            try:
+                return self._once(method, path, params)
+            except PveError as e:
+                if e.status not in TRANSIENT:
+                    raise
+            self.sleep(delay)
+        return self._once(method, path, params)
+
+    def _once(self, method: str, path: str, params: dict | None) -> Any:
         req = _build(self.base, method, path, params)
         req.add_header("Authorization", self._auth)
         return _send(self.opener, req, method, path)

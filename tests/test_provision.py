@@ -363,9 +363,9 @@ def test_clone_storage_makes_full_clones_on_the_template_node_then_migrates():
     assert e.error == "" and e.node == "pve-node7"
     clone = ("clone", "pve-node6", 3100, "lab-k8s-101-alice", "pve-node6", True, "local-lvm")
     assert clone in pve.calls
-    assert ("wait", "UPID:pve-node6:clone-3100", provision.FULL_CLONE_TIMEOUT) in pve.calls
+    assert ("wait", "UPID:pve-node6:clone-3100", 1800) in pve.calls  # 60G at 30 s/GiB
     assert ("migrate", "pve-node6", 3100, "pve-node7") in pve.calls
-    assert ("wait", "UPID:pve-node6:migrate-3100", provision.FULL_CLONE_TIMEOUT) in pve.calls
+    assert ("wait", "UPID:pve-node6:migrate-3100", 1800) in pve.calls
     names = [c[0] for c in pve.calls]
     assert names.index("migrate") < names.index("config")  # configured and started on the target
     assert pve.vms[3100]["node"] == "pve-node7"
@@ -378,7 +378,7 @@ def test_clone_storage_skips_the_migration_when_the_target_is_the_template_node(
     assert not any(c[0] == "migrate" for c in pve.calls)
 
 
-def test_migration_failure_is_reported_as_a_clone_error():
+def test_migration_failure_is_reported_as_a_migrate_error():
     pve = FakePve()
 
     def migrate(node, vmid, target):
@@ -386,7 +386,8 @@ def test_migration_failure_is_reported_as_a_clone_error():
 
     pve.migrate = migrate
     (e,) = provision.create(cd(["alice"]), local_cfg(), pve, FakeGuac(), parallel=1, **QUIET)
-    assert "migration aborted" in e.error and e.vmid == 3100 and e.node == "pve-node6"
+    assert e.error.startswith("migrate: ") and "migration aborted" in e.error
+    assert e.vmid == 3100 and e.node == "pve-node6"
 
 
 def test_auto_node_prefers_free_local_space_and_skips_full_nodes():
@@ -695,3 +696,201 @@ def test_k8s_file_whose_name_vanished_is_a_k8s_error_not_a_misnamed_cluster(tmp_
     (e,) = provision.create(c, CFG, pve, guac, parallel=1, **QUIET)
     assert e.error == f"k8s: cannot read the cluster name from {f}; keep name: under metadata:"
     assert execs(pve) == [] and e.guac_password
+
+
+def test_place_timeout_follows_the_disk_with_a_floor():
+    assert provision.place_timeout(60 * 2**30) == 1800
+    assert provision.place_timeout(12 * 2**30) == provision.FULL_CLONE_TIMEOUT
+
+
+def test_full_clones_and_migrations_are_throttled_apart_from_parallel():
+    """--parallel 8 must not put eight full clones and migrations on the template's node."""
+    pve = FakePve(nodes=("pve-node5", "pve-node7"), place_delay=0.05)
+    cfg = replace(local_cfg(), pve=replace(local_cfg().pve, clone_parallel=2))
+    names = [f"s{i}" for i in range(8)]
+    entries = provision.create(cd(names), cfg, pve, FakeGuac(), parallel=8, **QUIET)
+    assert all(e.error == "" for e in entries)
+    assert pve.max_placing == 2
+
+
+def test_linked_clones_are_not_throttled():
+    pve = FakePve(place_delay=0.02)
+    names = [f"s{i}" for i in range(6)]
+    provision.create(cd(names), CFG, pve, FakeGuac(), parallel=6, **QUIET)
+    assert pve.max_placing > 2
+
+
+def test_a_migration_that_outlasts_its_wait_is_finished_by_the_rerun():
+    pve, guac = FakePve(task_timeout_for={"migrate-3100"}), FakeGuac()
+    (first,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert first.error.startswith("migrate: still running to pve-node7")
+    assert first.vmid == 3100 and first.node == "pve-node7"
+    assert not any(c[0] == "config" for c in pve.calls)  # not set up on the wrong node
+    # the rerun while PVE still holds the lock leaves it alone
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error.startswith("migrate: still running") and "migrate lock" in again.error
+    assert sum(1 for c in pve.calls if c[0] == "migrate") == 1
+    # the move finished meanwhile: the rerun sets the VM up where it is and connects it
+    pve.vms[3100].update(node="pve-node7", lock=None)
+    (done,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert done.error == "" and done.node == "pve-node7" and done.vm_password
+    assert sum(1 for c in pve.calls if c[0] == "migrate") == 1
+    assert any(c[0] == "config" and c[1] == 3100 for c in pve.calls)
+    assert pve.vms[3100]["status"] == "running" and "alice" in guac.users
+
+
+def test_a_failed_migration_is_redone_by_the_rerun_then_set_up():
+    """The bug this replaces: a seat with a VMID and a clone error went straight to connect."""
+    pve, guac = FakePve(task_fail_for={"migrate-3100"}), FakeGuac()
+    (first,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert first.error.startswith("migrate: ") and first.node == "pve-node6"
+    pve.task_fail_for.clear()
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error == "" and again.node == "pve-node7"
+    assert [c[1:] for c in pve.calls if c[0] == "migrate"] == [
+        ("pve-node6", 3100, "pve-node7"),
+        ("pve-node6", 3100, "pve-node7"),
+    ]
+    assert pve.vms[3100]["status"] == "running" and "alice" in guac.users
+
+
+def test_an_old_roster_clone_error_with_a_vmid_is_set_up_not_just_connected(tmp_path):
+    """Rosters from before this change say "clone: ..." for a failed migration."""
+    pve, guac = FakePve(task_fail_for={"migrate-3100"}), FakeGuac()
+    (first,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    path = roster.path("k8s-101")
+    roster.write(path, [replace(first, error="clone: PVE 500: migration aborted")])
+    pve.task_fail_for.clear()
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error == "" and again.node == "pve-node7"
+    assert any(c[0] == "config" and c[1] == 3100 for c in pve.calls)
+
+
+def test_a_clone_that_outlasts_its_wait_is_placed_by_the_rerun():
+    pve, guac = FakePve(task_timeout_for={"clone-3100"}), FakeGuac()
+    (first,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert first.error.startswith("clone: still running") and first.vmid == 3100
+    pve.task_timeout_for.clear()
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error == "" and again.node == "pve-node7"
+    assert sum(1 for c in pve.calls if c[0] == "clone") == 1
+
+
+def test_a_vm_that_is_gone_is_cloned_again():
+    pve, guac = FakePve(task_fail_for={"migrate-3100"}), FakeGuac()
+    (first,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert first.error.startswith("migrate: ")
+    del pve.vms[3100]
+    pve.task_fail_for.clear()
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error == "" and sum(1 for c in pve.calls if c[0] == "clone") == 2
+
+
+def test_a_rerun_leaves_a_clone_the_token_cannot_see_yet():
+    """A full clone joins the pool only when it ends: invisible is not gone while PVE still
+    holds the VMID, and cloning again would copy the template twice."""
+    pve, guac = FakePve(task_timeout_for={"clone-3100"}), FakeGuac()
+    provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    pve.hidden.add(3100)
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error.startswith("clone: still running") and again.vmid == 3100
+    assert sum(1 for c in pve.calls if c[0] == "clone") == 1
+
+
+def test_a_vmid_now_used_by_another_seat_is_not_taken_over():
+    pve, guac = FakePve(task_fail_for={"migrate-3100"}), FakeGuac()
+    provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    # alice's VM went away and PVE handed 3100 to someone else's VM in the pool
+    pve.vms[3100].update(name="lab-k8s-101-bob")
+    pve.task_fail_for.clear()
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error == "" and again.vmid != 3100
+    assert pve.vms[3100]["name"] == "lab-k8s-101-bob"
+    assert not any(c[0] == "config" and c[1] == 3100 for c in pve.calls)
+
+
+def test_roster_vmids_are_not_handed_to_other_seats():
+    pve, guac = FakePve(task_timeout_for={"clone-3100"}), FakeGuac()
+    provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    del pve.vms[3100]  # PVE freed the id (in a real cluster the clone task may still own it)
+    pve.task_timeout_for.clear()
+    entries = provision.create(cd(["bob", "alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert {e.student: e.vmid for e in entries}["bob"] != 3100
+
+
+def test_an_error_while_resuming_keeps_the_seat_resumable():
+    pve, guac = FakePve(task_fail_for={"migrate-3100"}), FakeGuac()
+    provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    real = pve.vm_config
+
+    def vm_config(node, vmid):
+        if vmid == 3100:
+            raise PveError(596, "Broken pipe")
+        return real(node, vmid)
+
+    pve.vm_config = vm_config
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error.startswith("migrate: ") and "Broken pipe" in again.error
+    pve.vm_config, pve.task_fail_for = real, set()
+    (done,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert done.error == "" and pve.vms[3100]["node"] == "pve-node7"
+
+
+def test_a_lock_names_itself_and_how_to_clear_a_stale_one():
+    pve, guac = FakePve(task_fail_for={"migrate-3100"}), FakeGuac()
+    provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    pve.vms[3100]["lock"] = "backup"
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert "backup lock on VM 3100" in again.error and "qm unlock 3100" in again.error
+
+
+def test_a_vm_already_moved_off_the_template_node_stays_where_it_is():
+    """The target is picked again on every run; a finished move is not redone."""
+    pve, guac = (
+        FakePve(nodes=("pve-node5", "pve-node7"), task_timeout_for={"migrate-3100"}),
+        FakeGuac(),
+    )
+    (first,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    other = "pve-node5" if first.node == "pve-node7" else "pve-node7"
+    pve.vms[3100].update(node=other, lock=None)  # e.g. auto picked differently last time
+    (done,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert done.error == "" and done.node == other
+    assert sum(1 for c in pve.calls if c[0] == "migrate") == 1
+
+
+def test_an_unexpected_error_before_setup_resumes_placement_not_connect():
+    """A seat with a VMID and no VM password was never set up, whatever its error says."""
+    pve, guac = FakePve(task_fail_for={"migrate-3100"}), FakeGuac()
+    (first,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    roster.write(roster.path("k8s-101"), [replace(first, error="unexpected KeyError: 'node'")])
+    pve.task_fail_for.clear()
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error == "" and again.node == "pve-node7"
+    assert any(c[0] == "config" and c[1] == 3100 for c in pve.calls)
+
+
+def test_a_clone_that_never_shows_up_says_how_to_get_unstuck():
+    pve, guac = FakePve(task_timeout_for={"clone-3100"}), FakeGuac()
+    provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    pve.hidden.add(3100)
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert (
+        "qm config 3100 names lab-k8s-101-alice" in again.error and "qm destroy 3100" in again.error
+    )
+
+
+def test_a_clone_whose_reply_was_lost_keeps_its_vmid_and_is_not_cloned_twice():
+    pve, guac = FakePve(), FakeGuac()
+    real = pve.clone
+
+    def clone(*a, **kw):
+        real(*a, **kw)  # PVE did it; the answer never arrived
+        raise PveError(596, "Broken pipe")
+
+    pve.clone = clone
+    (first,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert first.error.startswith("clone: ") and first.vmid == 3100
+    pve.clone = real
+    (again,) = provision.create(cd(["alice"]), local_cfg(), pve, guac, parallel=1, **QUIET)
+    assert again.error == "" and again.vmid == 3100 and again.node == "pve-node7"
+    assert sorted(pve.vms) == [3100]

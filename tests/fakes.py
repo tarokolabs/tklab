@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import replace
 
 from tklab import setup
@@ -27,6 +29,9 @@ class FakePve:
         k8s_exit_for=None,
         k8s_hold=None,
         fail_file_write_for=None,
+        task_timeout_for=(),
+        task_fail_for=(),
+        place_delay=0.0,
     ):
         self.used = set(used)
         self.nodes = list(nodes)
@@ -41,6 +46,14 @@ class FakePve:
         self.k8s_exit_for = dict(k8s_exit_for or {})  # vm name -> exit code (default 0)
         self.k8s_hold = k8s_hold  # threading.Event: commands stay running until it is set
         self.fail_file_write_for = set(fail_file_write_for or ())
+        # upid suffixes ("migrate-3100") whose wait runs out of time, or whose task fails
+        self.task_timeout_for = set(task_timeout_for)
+        self.task_fail_for = set(task_fail_for)
+        self.place_delay = place_delay  # seconds a clone or migrate wait takes (overlap tests)
+        self.placing = 0
+        self.hidden: set[int] = set()  # VMs the token cannot see yet (a clone still copying)
+        self.max_placing = 0
+        self._place_lock = threading.Lock()
         self._execs: dict[int, dict] = {}
         self.inflight: dict[str, int] = {}
         self.max_inflight: dict[str, int] = {}
@@ -63,8 +76,10 @@ class FakePve:
         return list(self.nodes)
 
     def vm_node(self, vmid):
-        if vmid in self.vms:
+        if vmid in self.vms and vmid not in self.hidden:
             return self.vms[vmid]["node"]
+        if 3100 <= vmid < 3900:  # a student VM that is not there
+            raise PveError(404, f"VM {vmid} not found in the cluster")
         return self.template_node
 
     def vm_config(self, node, vmid):
@@ -75,11 +90,12 @@ class FakePve:
                 "memory": v["memory"],
                 "balloon": v["balloon"],
                 "scsi0": f"nas-nfs:3900/vm-{vmid}-disk-0.qcow2,size={v['disk']}",
+                **({"lock": v["lock"]} if v.get("lock") else {}),
             }
         return {"scsi0": f"nas-nfs:3900/base-3900-disk-0.qcow2,size={self.template_disk}"}
 
     def pool_vms(self, pool):
-        return [dict(v) for v in self.vms.values() if v["pool"] == pool]
+        return [dict(v) for k, v in self.vms.items() if v["pool"] == pool and k not in self.hidden]
 
     def status(self, node, vmid):
         return self.vms[vmid]["status"]
@@ -116,10 +132,26 @@ class FakePve:
     def wait_task(self, upid, timeout=300):
         assert upid.startswith("UPID:"), upid
         self.calls.append(("wait", upid, timeout))
+        kind = upid.rsplit(":", 1)[1]
+        if kind.startswith(("clone-", "migrate-")):
+            with self._place_lock:
+                self.placing += 1
+                self.max_placing = max(self.max_placing, self.placing)
+            time.sleep(self.place_delay)
+            with self._place_lock:
+                self.placing -= 1
+        if kind in self.task_timeout_for:
+            raise PveError(504, f"task {upid} did not finish within {timeout}s")
+        if kind in self.task_fail_for:
+            raise PveError(500, f"task {upid}: migration aborted")
 
     def migrate(self, node, vmid, target):
         self.calls.append(("migrate", node, vmid, target))
-        self.vms[vmid]["node"] = target
+        kind = f"migrate-{vmid}"
+        if kind in self.task_timeout_for:
+            self.vms[vmid]["lock"] = "migrate"  # still moving when the wait gives up
+        elif kind not in self.task_fail_for:
+            self.vms[vmid]["node"] = target
         return f"UPID:{node}:migrate-{vmid}"
 
     def set_config(self, node, vmid, **kv):
