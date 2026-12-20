@@ -532,7 +532,7 @@ def test_k8s_command_three_forms_and_rerun():
     inner = "'tkctl create cluster tk8s && tkctl use cluster tk8s && tkctl verify cluster tk8s'"
     assert inner in plain and plain.endswith("> /var/log/tklab-k8s.log 2>&1")
     preset = provision.k8s_command("ha", "tk8s", rerun=False)[2]
-    assert "--mode ha && tkctl use cluster tk8s" in preset
+    assert "tk8s --preset ha && tkctl use cluster tk8s" in preset
     f = provision.k8s_command("/tmp/x.yaml", "demo", rerun=False)[2]
     assert (
         "; mv -f /var/lib/tklab/cluster.yaml.next /var/lib/tklab/cluster.yaml && "
@@ -543,9 +543,10 @@ def test_k8s_command_three_forms_and_rerun():
         "tkctl verify cluster demo'"
     ) in f
     again = provision.k8s_command("ha", "tk8s", rerun=True, fresh=True)[2]
-    assert "'tkctl delete cluster tk8s --yes; tkctl create cluster tk8s --mode ha && " in again
+    assert "'tkctl delete cluster tk8s --yes; tkctl create cluster tk8s --preset ha && " in again
     resumed = provision.k8s_command("ha", "tk8s", rerun=True)[2]
-    assert "|| tkctl create cluster tk8s --mode ha; } && " in resumed and "--yes" not in resumed
+    assert "|| tkctl create cluster tk8s --preset ha; } && " in resumed
+    assert "--yes" not in resumed
     assert "--yes" not in plain
     assert provision.k8s_command("ha", "tk8s", rerun=False)[:2] == ["/bin/bash", "-c"]
 
@@ -555,7 +556,7 @@ def test_k8s_preset_tags_the_vm_and_sends_no_file():
     provision.create(k8s_cd(["alice"], "ha"), CFG, pve, guac, parallel=1, **QUIET)
     assert "k8s-ha" in pve.vms[3100]["tags"].split(";")
     assert not [c for c in pve.calls if c[0] == "file-write"]
-    assert "--mode ha" in script_of(execs(pve)[0])
+    assert "--preset ha" in script_of(execs(pve)[0])
 
 
 def test_k8s_file_is_written_before_exec_and_names_the_cluster(tmp_path):
@@ -586,7 +587,7 @@ def test_k8s_per_student_values_run_their_own_commands():
     provision.create(mixed, CFG, pve, guac, parallel=1, **QUIET)
     by_vm = {x[1]: script_of(x) for x in execs(pve)}
     assert set(by_vm) == {3100, 3102}
-    assert "--mode ha" in by_vm[3100] and "--mode" not in by_vm[3102]
+    assert "--preset ha" in by_vm[3100] and "--preset" not in by_vm[3102]
     assert not any(t.startswith("k8s") for t in pve.vms[3101]["tags"].split(";"))
 
 
@@ -695,7 +696,7 @@ def test_k8s_rerun_after_a_connect_failure_retags_with_the_current_value():
     assert "no IPv4" in e.error and "k8s-default" in pve.vms[3100]["tags"].split(";")
     pve.agent_timeout_for.clear()
     (again,) = provision.create(k8s_cd(["alice"], "ha"), CFG, pve, guac, parallel=1, **QUIET)
-    assert again.error == "" and "--mode ha" in script_of(execs(pve)[0])
+    assert again.error == "" and "--preset ha" in script_of(execs(pve)[0])
     assert "k8s-ha" in pve.vms[3100]["tags"].split(";")
 
 
