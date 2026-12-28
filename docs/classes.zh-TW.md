@@ -47,6 +47,8 @@ init_cluster = "ha"
 
 **規格與時間。** `ha`（3 台 control plane、3 台 worker、兩台 router）在預設規格的學員 VM（8 核 24G）從 `create class` 到 ready 約 5 分鐘，verify 後用掉 5.5G 記憶體，不用加規格。同一個 PVE 節點上同時最多建兩個叢集，更多會互搶拉 image 的頻寬而逾時。每個最多等 20 分鐘。
 
+**慢的節點。** 班級檔頂層寫 `wait_scale = 3`，每位學員的 `tkctl` 都會帶 `TK_WAIT_SCALE=3` 執行：tkctl 的每個等待上限（router 開機、apiserver、Cilium、節點 Ready、`verify` 的各項檢查）拉長成三倍，tklab 自己等建置的 20 分鐘也一樣。大班或 PVE 節點很忙時用；任何正數都可以（`2.5` 也行）。範本要裝 tk8s v2026.12.3 之後的版本；沒寫就照 tkctl 的上限。`describe class -o toml` 無法從 VM 讀回這個值，請保留在自己的班級檔裡。
+
 ## 名冊
 
 VMID、IP、Guacamole 帳密、VM 的 `student` 密碼與失敗原因寫在 `$XDG_STATE_HOME/tklab/<班名>.csv`（預設 `~/.local/state/…`），權限 0600。`tklab describe class <班名> --roster` 會印出來。

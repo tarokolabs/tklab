@@ -1027,3 +1027,23 @@ def test_a_tag_that_cannot_be_written_after_the_build_does_not_fail_the_seat():
     (e,) = provision.create(k8s_cd(["alice"]), CFG, pve, guac, parallel=1, log=said.append)
     assert e.error == ""
     assert any("cfs lock" in m and "tag" in m for m in said)
+
+
+def test_wait_scale_reaches_tkctl_and_stretches_tklabs_own_wait():
+    plain = provision.k8s_command("default", "tk8s", rerun=False)[2]
+    assert "TK_WAIT_SCALE" not in plain
+    scaled = provision.k8s_command("default", "tk8s", rerun=False, wait_scale=2.5)[2]
+    assert "bash -lc 'export TK_WAIT_SCALE=2.5; tkctl create cluster tk8s && " in scaled
+    assert provision.k8s_command("ha", "x", rerun=False, wait_scale=3)[2].count("SCALE=3;") == 1
+    assert provision.k8s_timeout(None) == provision.K8S_TIMEOUT
+    assert provision.k8s_timeout(3) == 3 * provision.K8S_TIMEOUT
+    assert provision.k8s_timeout(0.5) == provision.K8S_TIMEOUT  # never shorter than tklab's own
+
+
+def test_a_class_with_wait_scale_builds_with_it(monkeypatch):
+    monkeypatch.setattr(provision.time, "sleep", lambda s: None)
+    c = k8s_cd(["alice"])
+    pve, guac = FakePve(k8s_hold=threading.Event()), FakeGuac()  # never exits
+    (e,) = provision.create(replace(c, wait_scale=2), CFG, pve, guac, parallel=1, **QUIET)
+    assert "export TK_WAIT_SCALE=2;" in script_of(execs(pve)[0])
+    assert e.error.startswith(f"k8s: still running after {2 * provision.K8S_TIMEOUT}s")

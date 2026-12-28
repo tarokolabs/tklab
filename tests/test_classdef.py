@@ -235,3 +235,21 @@ def test_init_cluster_preset_name_caps_the_length_like_tk8s():
 def test_cluster_name_skips_comments_and_blank_lines():
     assert classdef.cluster_name("metadata:  # the cluster\n  name: a\n") == "a"
     assert classdef.cluster_name("metadata:\n# column-0 comment\n\n  name: b\nspec: {}\n") == "b"
+
+
+def test_wait_scale_is_a_class_wide_positive_number(tmp_path):
+    base = 'name = "k8s-101"\ncount = 2\n'
+    assert classdef.from_file(write(tmp_path, base), vm=VM).wait_scale is None
+    for value, want in (("3", 3), ("2.5", 2.5)):
+        cd = classdef.from_file(write(tmp_path, base + f"wait_scale = {value}\n"), vm=VM)
+        assert cd.wait_scale == want
+    for bad in ("0", "-1", '"3"', "true", "nan", "inf"):
+        with pytest.raises(classdef.ClassDefError, match="wait_scale must be a positive number"):
+            classdef.from_file(write(tmp_path, base + f"wait_scale = {bad}\n"), vm=VM)
+
+
+def test_to_toml_round_trips_wait_scale(tmp_path):
+    text = 'name = "k8s-101"\nwait_scale = 2.5\nstudents = ["alice"]\n'
+    cd = classdef.from_file(write(tmp_path, text), vm=VM)
+    assert "wait_scale = 2.5" in classdef.to_toml(cd)
+    assert classdef.from_file(write(tmp_path, classdef.to_toml(cd)), vm=VM) == cd
