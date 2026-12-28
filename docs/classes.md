@@ -47,6 +47,8 @@ With `--init-cluster` (`init_cluster` in the file), once a VM is connected to Gu
 
 **Size and time.** `ha` (3 control planes, 3 workers, two routers) on a student VM of the default size (8 cores, 24G) takes about 5 minutes from `create class` to ready and uses 5.5G of memory after verify, so the VM needs no extra resources. At most two clusters are created at a time on one PVE node, since more would compete for bandwidth while pulling images and time out. Each may take up to 20 minutes.
 
+**Slow nodes.** `wait_scale = 3` at the top of the class file runs every student's `tkctl` with `TK_WAIT_SCALE=3`: each of tkctl's wait limits (the router's boot, the apiserver, Cilium, nodes Ready, `verify`'s checks) becomes three times as long, and tklab's own 20 minutes for the build too. Use it for a large class or busy PVE nodes; any positive number works (`2.5` too). It needs tk8s v2026.12.3 or later in the template; without it, tkctl's limits apply. `describe class -o toml` cannot read it back from the VMs, so keep it in your class file.
+
 ## The roster
 
 VMIDs, IPs, Guacamole credentials, the password of the VM's `student` user and the reasons for failures are written to `$XDG_STATE_HOME/tklab/<class>.csv` (default `~/.local/state/…`) with mode 0600. `tklab describe class <class> --roster` prints it.

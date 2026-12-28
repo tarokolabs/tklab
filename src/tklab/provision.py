@@ -71,8 +71,20 @@ def size_bytes(size: str) -> int:
     return int(m.group(1)) * UNITS[m.group(2)]
 
 
+def k8s_timeout(wait_scale: float | None) -> int:
+    """How long tklab waits for a build: K8S_TIMEOUT, stretched like tkctl's own waits."""
+    if wait_scale is None:
+        return K8S_TIMEOUT
+    return max(K8S_TIMEOUT, math.ceil(K8S_TIMEOUT * wait_scale))
+
+
 def k8s_command(
-    init_cluster: str, cluster_name: str, *, rerun: bool, fresh: bool = False
+    init_cluster: str,
+    cluster_name: str,
+    *,
+    rerun: bool,
+    fresh: bool = False,
+    wait_scale: float | None = None,
 ) -> list[str]:
     """The guest-agent command that builds the student's cluster: tkctl as the VM user, output
     to K8S_LOG. A cluster.yaml is made world-readable first (the agent writes it 0666).
@@ -95,6 +107,8 @@ def k8s_command(
         ready = f'grep -A1 -x status: {state} | grep -qx "  phase: Ready"'
         create = f"{{ {ready} || {create}; }}"
     inner = f"{create} && tkctl use cluster {cluster_name} && tkctl verify cluster {cluster_name}"
+    if wait_scale is not None:  # tkctl's create and verify both read it
+        inner = f"export TK_WAIT_SCALE={wait_scale!r}; {inner}"
     # this shell holds the lock until the build ends; the build itself gets fd 9 closed, so
     # tkctl's children (containers, units) cannot keep it after
     busy = f"exec 9>{K8S_LOCK}; flock -n 9 || exit {K8S_BUSY}; "
@@ -473,14 +487,17 @@ def _k8s(c: _Class, s: Student, e: roster.Entry, *, rerun: bool, retag: bool) ->
         try:
             if text is not None:
                 c.pve.agent_file_write(e.node, e.vmid, f"{K8S_FILE}.next", text)
-            command = k8s_command(s.init_cluster, cluster, rerun=rerun, fresh=fresh)
+            command = k8s_command(
+                s.init_cluster, cluster, rerun=rerun, fresh=fresh, wait_scale=c.cd.wait_scale
+            )
             pid = c.pve.agent_exec(e.node, e.vmid, command)
+            limit = k8s_timeout(c.cd.wait_scale)
             elapsed = 0
             while True:
                 status = c.pve.agent_exec_status(e.node, e.vmid, pid)
                 if status.get("exited"):
                     break
-                if elapsed >= K8S_TIMEOUT:
+                if elapsed >= limit:
                     break
                 c.sleep(K8S_POLL)
                 elapsed += K8S_POLL
@@ -495,7 +512,7 @@ def _k8s(c: _Class, s: Student, e: roster.Entry, *, rerun: bool, retag: bool) ->
             except PveError as err:  # the build stands; a rerun without the tag rebuilds
                 c.log(f"{name}: could not update the k8s tag: {err}")
     if code is None:
-        return outcome(f"k8s: still running after {K8S_TIMEOUT}s, see {K8S_LOG} in the VM")
+        return outcome(f"k8s: still running after {limit}s, see {K8S_LOG} in the VM")
     if rerun and code == K8S_BUSY:
         return outcome(
             f"k8s: the previous attempt is still running in the VM (see {K8S_LOG}); "

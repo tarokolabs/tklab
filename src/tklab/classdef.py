@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import tomllib
 from dataclasses import dataclass
@@ -41,6 +42,7 @@ class ClassDef:
     students: tuple[Student, ...]
     expires: date | None = None
     node: str | None = None
+    wait_scale: float | None = None  # TK_WAIT_SCALE for every student's tkctl; None: tkctl's 1
 
 
 def vm_name(class_name: str, student: Student) -> str:
@@ -129,6 +131,7 @@ def _build(
     overrides: dict[str, dict],
     errors: list[str],
     init: dict[str, str | None],
+    wait_scale: float | None = None,
 ) -> ClassDef:
     if not isinstance(name, str) or not NAME_RE.match(name):
         errors.append(f"name must match {NAME_RE.pattern}, got {name!r}")
@@ -153,7 +156,17 @@ def _build(
         raise ClassDefError("invalid class definition:\n  " + "\n  ".join(errors))
     assert isinstance(name, str)
     students = tuple(Student(name=n, init_cluster=init.get(n), **specs[n]) for n in names)
-    return ClassDef(name=name, students=students, expires=expires, node=node)
+    return ClassDef(name=name, students=students, expires=expires, node=node, wait_scale=wait_scale)
+
+
+def _parse_wait_scale(value: object, errors: list[str]) -> float | None:
+    if value is None:
+        return None
+    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if not number or not math.isfinite(value) or value <= 0:  # type: ignore[arg-type,operator]
+        errors.append(f"wait_scale must be a positive number like 3 or 2.5, got {value!r}")
+        return None
+    return value  # type: ignore[return-value]
 
 
 def from_flags(
@@ -227,7 +240,8 @@ def from_file(path: Path, *, vm: VmConfig) -> ClassDef:
         errors.append("node must be a string")
         node = None
     expires = _parse_date(raw.get("expires"), errors)
-    return _build(name, names, expires, node, vm, class_vm, overrides, errors, init)
+    wait_scale = _parse_wait_scale(raw.get("wait_scale"), errors)
+    return _build(name, names, expires, node, vm, class_vm, overrides, errors, init, wait_scale)
 
 
 def to_toml(cd: ClassDef) -> str:
@@ -237,6 +251,8 @@ def to_toml(cd: ClassDef) -> str:
         lines.append(f"expires = {cd.expires.isoformat()}")
     if cd.node:
         lines.append(f'node = "{cd.node}"')
+    if cd.wait_scale is not None:
+        lines.append(f"wait_scale = {cd.wait_scale!r}")
     lines.append("students = [" + ", ".join(f'"{s.name}"' for s in cd.students) + "]")
     # Per-student specs are written in full so the file does not depend on the instructor config.
     for s in cd.students:
